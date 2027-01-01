@@ -1,0 +1,195 @@
+# Zammad with GTB sign-in. See README.md in this directory.
+name: zammad
+
+x-zammad: &zammad
+  image: ghcr.io/zammad/zammad:${ZAMMAD_VERSION:?Set the version in .env}
+  init: true
+  restart: unless-stopped
+  environment: &zammad-environment
+    MEMCACHE_SERVERS: zammad-memcached:11211
+    REDIS_URL: redis://zammad-redis:6379
+    POSTGRESQL_HOST: zammad-postgresql
+    POSTGRESQL_PORT: "5432"
+    POSTGRESQL_DB: zammad_production
+    POSTGRESQL_USER: zammad
+    POSTGRESQL_PASS: ${POSTGRES_PASS:?Set a random value, letters and digits only}
+    POSTGRESQL_OPTIONS: ?pool=50
+    POSTGRESQL_DB_CREATE: "false"
+    ELASTICSEARCH_ENABLED: "true"
+    ZAMMAD_HTTP_TYPE: https
+    ZAMMAD_FQDN: ${PUBLIC_HOST:?Set the host name of Zammad}
+    # The proxy ends TLS. Without this Zammad writes no session cookie and every sign-in fails.
+    NGINX_SERVER_SCHEME: https
+    RAILS_TRUSTED_PROXIES: ${PROXY_ADDRESS:?Set the address of the reverse proxy with the certificate}
+    BACKUP_DIR: /var/tmp/zammad
+    BACKUP_TIME: "03:00"
+    HOLD_DAYS: "7"
+    TZ: Europe/Berlin
+  volumes:
+    - ./backups:/var/tmp/zammad:ro
+    - zammad-storage:/opt/zammad/storage
+  extra_hosts: &hosts
+    # Both names lead to the reverse proxy, also from inside the network.
+    - "${PUBLIC_HOST}:${PROXY_ADDRESS}"
+    - "${GTB_HOST:?Set the host name of GTB}:${GTB_ADDRESS:?Set the address of GTB}"
+  depends_on: &data-services
+    zammad-memcached: { condition: service_healthy }
+    zammad-postgresql: { condition: service_healthy }
+    zammad-redis: { condition: service_healthy }
+
+services:
+  zammad-init:
+    <<: *zammad
+    command: ["zammad-init"]
+    restart: on-failure
+    user: 0:0
+
+  zammad-railsserver:
+    <<: *zammad
+    command: ["zammad-railsserver"]
+    environment:
+      <<: *zammad-environment
+      # Only read by zammad-setup.rb.
+      ADMIN_EMAIL: ${ADMIN_EMAIL:?Set the address of the emergency account}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set a random value}
+      OIDC_ISSUER: ${OIDC_ISSUER:?}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:?}
+    volumes:
+      - ./backups:/var/tmp/zammad:ro
+      - zammad-storage:/opt/zammad/storage
+      - ./zammad-setup.rb:/gtb/zammad-setup.rb:ro
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:3000"]
+      interval: 30s
+      timeout: 5s
+      # The first start creates the database.
+      start_period: 600s
+      retries: 3
+
+  zammad-scheduler:
+    <<: *zammad
+    command: ["zammad-scheduler"]
+
+  zammad-websocket:
+    <<: *zammad
+    command: ["zammad-websocket"]
+
+  zammad-nginx:
+    <<: *zammad
+    command: ["zammad-nginx"]
+    init: false
+    ports:
+      - "${LISTEN_ADDRESS:?Set the address the proxy reaches}:${ZAMMAD_PORT:-3030}:8080"
+    depends_on:
+      zammad-railsserver: { condition: service_healthy }
+
+  zammad-backup:
+    <<: *zammad
+    command: ["zammad-backup"]
+    user: 0:0
+    volumes:
+      - ./backups:/var/tmp/zammad
+      - zammad-storage:/opt/zammad/storage
+
+  zammad-postgresql:
+    image: postgres:17.12-alpine
+    restart: unless-stopped
+    command: postgres -c max_connections=200
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASS}
+      ZAMMAD_DB_PASS: ${POSTGRES_PASS}
+    volumes:
+      - zammad-db:/var/lib/postgresql/data
+    configs:
+      - source: create-database
+        target: /docker-entrypoint-initdb.d/10-zammad.sh
+        mode: 0555
+    healthcheck:
+      # Over TCP, because the server that only runs during the first set-up does not listen there.
+      test: ["CMD-SHELL", "PGPASSWORD=\"$${ZAMMAD_DB_PASS}\" psql -qw -o /dev/null -h 127.0.0.1 -U zammad -d zammad_production -c 'SELECT 1'"]
+      interval: 10s
+      timeout: 5s
+      start_period: 60s
+
+  zammad-redis:
+    image: redis:8.12.2-alpine
+    restart: unless-stopped
+    volumes:
+      - zammad-redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+
+  zammad-memcached:
+    image: memcached:1.6.47-alpine
+    restart: unless-stopped
+    command: memcached -m 128M
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "11211"]
+      interval: 10s
+      timeout: 5s
+
+  zammad-elasticsearch:
+    image: elasticsearch:9.6.0
+    restart: unless-stopped
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: -Xms${SEARCH_MEMORY:-512m} -Xmx${SEARCH_MEMORY:-512m}
+    volumes:
+      - zammad-search:/usr/share/elasticsearch/data
+
+  gtb-login:
+    image: node:24-slim
+    # Runs only after the seal exists, so Zammad can be installed before it.
+    profiles: [gtb]
+    restart: unless-stopped
+    init: true
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    working_dir: /app
+    command: ["node", "server.mjs"]
+    ports:
+      - "${LISTEN_ADDRESS}:${GTB_LOGIN_PORT:-3031}:3001"
+    volumes:
+      - ./gtb.mjs:/app/gtb.mjs:ro
+      - ./page.mjs:/app/page.mjs:ro
+      - ./persons.mjs:/app/persons.mjs:ro
+      - ./provider.mjs:/app/provider.mjs:ro
+      - ./server.mjs:/app/server.mjs:ro
+      - ./gtb:/gtb:ro
+      # The only place the service writes to.
+      - ./people:/people
+    environment:
+      OIDC_ISSUER: ${OIDC_ISSUER}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID}
+      OIDC_REDIRECT_URI: https://${PUBLIC_HOST}/auth/openid_connect/callback
+      GTB_ORIGIN: https://${GTB_HOST}
+      GTB_SEAL_ID: ${GTB_SEAL_ID:-}
+      GTB_SEAL_KEY_FILE: /gtb/seal-key.pem
+      GTB_PEOPLE_FILE: /people/people.json
+    extra_hosts: *hosts
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3001' + new URL(process.env.OIDC_ISSUER).pathname + '/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+
+configs:
+  create-database:
+    # The role Zammad connects with is not the superuser of the server.
+    content: |
+      #!/bin/bash
+      set -e
+      psql -v ON_ERROR_STOP=1 -U postgres -v pass="$${ZAMMAD_DB_PASS}" <<'EOSQL'
+      CREATE ROLE zammad LOGIN PASSWORD :'pass';
+      CREATE DATABASE zammad_production OWNER zammad;
+      EOSQL
+
+volumes:
+  zammad-db:
+  zammad-redis:
+  zammad-search:
+  zammad-storage:
