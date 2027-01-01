@@ -70,8 +70,9 @@ sudo docker compose up -d
 sudo docker compose exec zammad-railsserver bundle exec rails runner /gtb/zammad-setup.rb gtb
 ```
 
-**6. Erster Hauptbenutzer.** In Zammad **GTB** wählen und scannen. Mit dem angezeigten Code auf dem Docker-Host den
-Hauptbenutzer bestimmen, die Seite geht dann weiter. Nach dieser ersten Anmeldung macht der zweite Befehl ihn auch in
+**6. Erster Hauptbenutzer.** Zammad in einem privaten Fenster öffnen, **GTB** wählen und scannen. Mit dem angezeigten
+Code auf dem Docker-Host den Hauptbenutzer bestimmen, die Seite geht dann weiter. Sie gilt 10 Minuten, danach neu
+scannen, der Code bleibt gleich. Nach dieser ersten Anmeldung macht der zweite Befehl ihn auch in
 Zammad zum Administrator, danach die Seite neu laden:
 
 ```bash
